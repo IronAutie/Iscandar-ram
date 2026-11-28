@@ -1,0 +1,235 @@
+PATCH 0014 (kernel round): self-repair of the arena's
+image mapping, in the core's free path.
+Targets: Linux 6.12.116, applied after 0013.
+File touched: mm/iscandar/core.c only.
+
+Subject: iscandar: repair arena image entries on free
+(patch 0014)
+
+The defect this answers was diagnosed and reproduced
+at KR12 (2026-11-27). The arena is a section of the
+kernel image, so its pages are highmap pages, and the
+kernel's protection machinery mirrors a protection
+change made on any other mapping of such a page into
+the image mapping (cpa_process_alias,
+arch/x86/mm/pat/set_memory.c). Module memory is
+served by the vmalloc door from the arena; the module
+loader sets its init sections read-only in the
+vmalloc mapping, the change is mirrored into the
+image entries, and the init pages are freed at the
+end of the load with read-only image entries left
+behind. Nothing in the stock design restores them: a
+stock vmalloc page has no image alias to restore.
+The engine's books are offsets and stayed correct
+throughout; a recycled page faulted on its first
+write through the slab door, twice, on two different
+recycled init pages, each time within a fraction of
+a second of a module load. No earlier test loaded a
+module, which is why eleven boots stayed quiet.
+
+Andrew's ruling (2026-11-27): "self-repairing is
+mandatory." The layer does not depend on other
+subsystems leaving its pages alone, and it does not
+refuse the allocations that expose it; it restores
+its own mapping state.
+
+The repair sits in iscandar_free, the one point
+every door's recycling funnels through, inside the
+engine's spin section, before the store takes the
+run back. For each page of the run, the image entry
+is checked against the one correct content, which is
+fully determined: the page's own physical address
+under the data template (present, writable, accessed,
+dirty, global, NX; a large entry adds the page-size
+bit). An entry that already reads so is left alone.
+An entry that differs is rewritten in place, its
+translation flushed with flush_tlb_one_kernel, and
+the rewrite counted in the new repairs counter,
+which /proc/iscandar reports beside the existing
+counters. A page whose entry cannot be vouched for
+(no entry, or a level at which this repair does not
+write) fails the whole free closed: the books stay
+exactly as they are, the finding is counted in
+repairs_failed and in violations, and the run does
+not re-enter the pool.
+
+The walk is lookup_address, a compare, a conditional
+set_pte or set_pmd, and a single-address flush: no
+set_memory call, nothing that sleeps, so the free
+path's atomic discipline (R2) is kept. The
+allocation path is untouched, and no engine text is
+modified (R9 stands for this patch).
+
+Desk status: applies cleanly in sequence after 0013
+and compiles at the desk (see PATCH-0014-NOTE.md at
+the repository root; the scratch work is in
+build/kernel/kr13-scratch/). A desk check is not a
+bench pass: the KR13 bench test is the verdict.
+
+--- a/mm/iscandar/core.c
++++ b/mm/iscandar/core.c
+@@ -23,6 +23,9 @@
+ #include <linux/string.h>
+ #include <linux/timex.h>
+ 
++#include <asm/pgtable.h>
++#include <asm/tlbflush.h>
++
+ #include "Beam.h"
+ #include "BeamCoordinate.h"
+ #include "CPUPointer.h"
+@@ -250,6 +253,110 @@
+ 		iscandar_worst_steps[cl] = steps;
+ }
+ 
++/* Self-repair of the arena's image mapping (patch
++ * 0014; Andrew's ruling, 2026-11-27: "self-repairing
++ * is mandatory").
++ *
++ * The arena is a section of the kernel image, so its
++ * pages are highmap pages, and the kernel's protection
++ * machinery mirrors a protection change made on any
++ * other mapping of such a page into the image mapping
++ * (cpa_process_alias, arch/x86/mm/pat/set_memory.c).
++ * Measured case (KR12, 2026-11-27): module memory is
++ * served by the vmalloc door from the arena; the
++ * module loader sets its init sections read-only in
++ * the vmalloc mapping (module_enable_ro), the change
++ * is mirrored into the image entries, and the init
++ * pages are then freed at the end of the load with
++ * read-only image entries left behind. Nothing in the
++ * stock design restores them: a stock vmalloc page has
++ * no image alias to restore. The engine's books are
++ * offsets and stayed correct throughout; the recycled
++ * page faulted on its first write through the slab
++ * door.
++ *
++ * The layer therefore does not depend on other
++ * subsystems leaving its pages alone. On every free,
++ * before the run goes back to the store, each of its
++ * pages has its image entry checked against the one
++ * correct content, which is fully determined: the
++ * page's own physical address under the data template
++ * (present, writable, accessed, dirty, global, NX; a
++ * large entry adds the page-size bit). An entry that
++ * already reads so is left alone. An entry that
++ * differs is rewritten in place and its translation
++ * flushed, and the rewrite is counted in
++ * iscandar_repairs. A page whose entry cannot be
++ * vouched for (no entry, or a level at which this
++ * repair does not write) fails the whole free closed:
++ * the books stay exactly as they are, the finding is
++ * counted in iscandar_repairs_failed and in
++ * iscandar_violations, and the run does not re-enter
++ * the pool (R12, the free path's standing shape).
++ *
++ * The repair runs inside the engine's spin section,
++ * on the free path only; the allocation path is
++ * untouched. It is a raw walk, a compare, a
++ * conditional write, and a single-address flush: no
++ * set_memory call, nothing that sleeps, so the free
++ * path's atomic discipline (R2) is kept. Callers must
++ * hold iscandar_engine_lock, as iscandar_free does;
++ * the counters are plain, under the same discipline
++ * as the ledgers above. */
++static u64 iscandar_repairs;
++static u64 iscandar_repairs_failed;
++
++#define ISCANDAR_DATA_FLAGS \
++	(_PAGE_PRESENT | _PAGE_RW | _PAGE_ACCESSED | \
++	 _PAGE_DIRTY | _PAGE_GLOBAL | _PAGE_NX)
++
++static int iscandar_repair_page(u32 page)
++{
++	unsigned long va = (unsigned long)arena +
++		((unsigned long)page << PAGE_SHIFT);
++	phys_addr_t phys = (phys_addr_t)page_to_pfn(
++		iscandar_offset_to_page(0)) << PAGE_SHIFT;
++	unsigned int level;
++	pte_t *entry;
++
++	phys += (phys_addr_t)page << PAGE_SHIFT;
++	entry = lookup_address(va, &level);
++	if (!entry)
++		return -ENOENT;
++	if (level == PG_LEVEL_4K) {
++		pteval_t want = (pteval_t)phys | ISCANDAR_DATA_FLAGS;
++
++		if (pte_val(*entry) == want)
++			return 0;
++		set_pte(entry, __pte(want));
++	} else if (level == PG_LEVEL_2M) {
++		pmdval_t want = (pmdval_t)(phys & PMD_MASK) |
++			ISCANDAR_DATA_FLAGS | _PAGE_PSE;
++
++		if (pmd_val(*(pmd_t *)entry) == want)
++			return 0;
++		set_pmd((pmd_t *)entry, __pmd(want));
++	} else {
++		return -EOPNOTSUPP;
++	}
++	flush_tlb_one_kernel(va);
++	iscandar_repairs++;
++	return 0;
++}
++
++static int iscandar_repair_run(u32 start, u32 total)
++{
++	u32 i;
++	int ret;
++
++	for (i = 0; i < total; i++) {
++		ret = iscandar_repair_page(start + i);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
+ /* CPUPointer to global page, and back. The pointer's
+  * start field IS the global sector, cube * 32768 +
+  * displacement (CPUPointer.h), and at this build's
+@@ -396,6 +503,7 @@
+ 	unsigned long flags;
+ 	cycles_t t0;
+ 	int32_t st;
++	int ret;
+ 
+ 	if (unlikely(!iscandar_ptr_in_arena(p))) {
+ 		/* The doors range-test first; a call here with
+@@ -429,6 +537,21 @@
+ 		total = count;
+ 		start = page;
+ 	}
++	/* Self-repair (patch 0014): vouch for the image
++	 * entry of every page in the run, and repair any
++	 * that another mapping's protection change left
++	 * behind, before the store takes the run back. A
++	 * page that cannot be vouched for fails the free
++	 * closed: the books stay exactly as they are. */
++	ret = iscandar_repair_run(start, total);
++	if (unlikely(ret)) {
++		iscandar_repairs_failed++;
++		iscandar_violations++;
++		spin_unlock_irqrestore(&iscandar_engine_lock, flags);
++		pr_err("iscandar: image entry of a page in the run at %u cannot be vouched for (%d); free refused, run stays granted\n",
++		       start, ret);
++		return;
++	}
+ 	st = iscandar_page_to_cptr(start, total, &ptr);
+ 	if (unlikely(st != K4_SUCCESS)) {
+ 		iscandar_violations++;
+@@ -648,10 +771,11 @@
+ 	seq_printf(m, "beam cardinality %d count_overall %d sectors_supported %d lead %d\n",
+ 		   beam->cardinality, beam->count_overall,
+ 		   beam->sectors_supported, beam->lead);
+-	seq_printf(m, "live_pages %llu refusals %llu violations %llu slab_page_calls %lld\n",
++	seq_printf(m, "live_pages %llu refusals %llu violations %llu slab_page_calls %lld repairs %llu repairs_failed %llu\n",
+ 		   iscandar_live_pages, iscandar_refusals,
+ 		   iscandar_violations,
+-		   (long long)atomic64_read(&iscandar_slab_page_calls));
++		   (long long)atomic64_read(&iscandar_slab_page_calls),
++		   iscandar_repairs, iscandar_repairs_failed);
+ 	for (i = 0; i < ISCANDAR_CL_COUNT; i++)
+ 		seq_printf(m, "class %s calls %llu worst_cycles %llu total_steps %llu worst_steps %llu\n",
+ 			   iscandar_class_names[i],
