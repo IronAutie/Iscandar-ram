@@ -22,8 +22,10 @@ login and runs applications with its allocation calls served by
 Iscandar.
 
 Papers 1 and 2 are archived with Zenodo DOIs 10.5281/zenodo.23748412
-and 10.5281/zenodo.24044354. Paper 3's DOI and tag are added here
-when the release is made.
+and 10.5281/zenodo.24044354. Paper 3 is archived with Zenodo DOI
+10.5281/zenodo.24810540 (release v1.2.1; v1.2.0 carries the same
+content and was published just before the Zenodo integration was
+enabled for this repository).
 
 The stack of repositories:
 
