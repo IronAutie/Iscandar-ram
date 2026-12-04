@@ -1,0 +1,60 @@
+% Overview insert for "Debian to Iscandar: Full Speed Ahead! (3)" (Overleaf copy of record)
+% Updated 2026-11-26 (America/Los_Angeles): supersedes the PDF version of this packet.
+% Andrew's ruling: native LaTeX (TikZ) figures, not PDF. No PDF upload is needed.
+% To use: add \usepackage{tikz} to the preamble if it is not already there, then paste
+% the block below into the paper. The figure sits just below the \section*{Overview}
+% heading, per Andrew's placement. Float specifier is [h] so it stays with the heading;
+% if Overleaf still floats it away, change [h] to [H] and add \usepackage{float}.
+% Caption wording uses "translation layer" throughout, matching the rename of the
+% former "The Adaptation Layer" heading to "The Translation Layer".
+% Andrew's Overview prose (drafted 2026-11-27T00:36Z) is NOT included here: it is
+% still under his review, with three flags raised in chat (the scope of "in lieu of
+% Debian's buddy system", "appending" vs the memblock geometry, and paragraph breaks
+% as blank lines rather than trailing \\).
+
+\section*{Overview}
+% Memory map figure for "Debian to Iscandar: Full Speed Ahead! (3)", as native LaTeX (TikZ).
+% No PDF needed: paste this whole block into the paper where the figure belongs.
+% Requires \usepackage{tikz} in the preamble.
+\begin{figure}[h]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[font=\small]
+  % --- Arena: four cubes ---
+  \foreach \i in {0,1,2,3} {
+    \draw[fill=blue!12, draw=black] (0, {6.0 + \i*1.1}) rectangle (4.2, {7.1 + \i*1.1});
+    \draw[fill=yellow!35, draw=black] (0, {6.0 + \i*1.1}) rectangle (0.7, {6.35 + \i*1.1});
+    \node at (2.1, {6.55 + \i*1.1}) {Cube \i};
+  }
+  \draw[draw=black, thick] (0, 6.0) rectangle (4.2, 10.4);
+  \node[anchor=east] at (-0.15, 10.4) {0x40000000};
+  \node[anchor=east] at (-0.15, 6.0) {0x20000000};
+  \node[anchor=west, font=\bfseries] at (4.5, 9.6) {Iscandar (deterministic memory management)};
+  \node[anchor=west, text width=7.4cm] at (4.5, 8.35) {%
+    512 MiB, reserved in memblock before the buddy allocator.
+    4 cubes of 32,768 pages; 84 fixture pages pre-marked;
+    130,988 pages net served. The bottom corner of each cube
+    holds its share of Iscandar's bookkeeping memory,
+    initialized at link time.};
+
+  % --- Translation layer ---
+  \draw[fill=yellow!35, draw=black] (0, 5.05) rectangle (4.2, 5.5);
+  \node at (2.1, 5.275) {translation layer};
+  \node[anchor=east, font=\itshape] at (-0.15, 5.275) {in kernel image};
+  \node[anchor=west, font=\bfseries] at (4.5, 5.85) {The Translation Layer};
+  \node[anchor=west, text width=7.4cm] at (4.5, 5.0) {%
+    Allocation and Free branches from the kernel text into
+    calls to Iscandar equivalents.};
+
+  % --- Debian ---
+  \draw[fill=gray!25, draw=black] (0, 0) rectangle (4.2, 4.3);
+  \node[anchor=east] at (-0.15, 0) {0x00000000};
+  \node[anchor=west, font=\bfseries] at (4.5, 2.6) {Debian (buddy system memory management)};
+  \node[anchor=west, text width=7.4cm] at (4.5, 1.55) {%
+    Kernel image and initramfs root. 462 MB visible to the
+    buddy allocator at the KR11 reading, 37 MB used: page
+    cache, user pages, page tables, DMA backings.};
+\end{tikzpicture}}
+\caption{The loadable memory map of the Fubuki QEMU guest. Debian occupies the low half under the buddy allocator. Above it, set off on both sides, sits the translation layer: Allocation and Free branches from the kernel text into calls to Iscandar equivalents. The arena, 512 MiB at 0x20000000, is served by Iscandar; the bottom corner of each cube holds its share of Iscandar's bookkeeping memory, initialized at link time.}
+\label{fig:memory-map}
+\end{figure}

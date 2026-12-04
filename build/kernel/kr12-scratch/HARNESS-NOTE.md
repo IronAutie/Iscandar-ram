@@ -248,3 +248,83 @@ mutex_lock_interruptible, default_llseek).
    control boot's prefix census as a cross-check that the
    harness traffic really went stock-side, it is there to
    be read, and the sheet can be amended to require it.
+
+## 7. ICH2 revision (2026-11-29)
+
+The harness is revised at Andrew's go, in harness/ich2/ beside
+the original source, which is unchanged. The revision is
+confined to the labelling, per the settled scope:
+
+- ich_read_state is deleted. In its place, ich_probe_label:
+  one one-page vmalloc, vmalloc_to_pfn on the grant, vfree.
+  A frame inside the arena span labels the boot serving;
+  outside, control. The span is a module parameter pair
+  (arena_base_pfn, arena_pages) defaulting to the build of
+  record (0x2ad0, 131072); the ICH2 header prints the probe
+  frame and the span used, so the label carries its evidence.
+  Soundness: the arena's frames are the kernel image's own
+  and never enter the stock allocator's hands, in either
+  boot, so a stock grant cannot land in the span.
+- Every emitted tag is ICH2. Sizes, warmup, sampling, the
+  sort, the reduction and the line format are ICH1's.
+- Desk checks run 2026-11-29: the object compiles against
+  the staged tree with no warnings after one fix (vmalloc_to_pfn
+  is declared in linux/mm.h, now included; the first compile
+  caught its absence). modpost on this VM fails only for the
+  copied tree's missing Module.symvers, the documented desk
+  limit from section 5. Every undefined symbol in the object
+  was audited against the sources: all are EXPORT_SYMBOL in
+  the tree (param_ops_ulong through the STANDARD_PARAM_DEF
+  macro in kernel/params.c), except __this_module, which is
+  the module's own struct and resolves by construction.
+- Still bench-only, as before: the first insmod and run of
+  ICH2 are its own first test, with the header's probe line
+  as the pass criterion (boot=serving with a probe frame
+  inside the span, in the serving boot).
+- First live run, Boot A (serving), 2026-11-29: header
+  "ICH2 header boot=serving probe_pfn=0x10ef2
+  arena_base_pfn=0x2ad0 arena_pages=131072"; the probe frame
+  sits inside the span, so the label is evidence as designed.
+  Full table produced, done line printed, no abort. Serving
+  medians in cycles, alloc: 27208 (1p), 28524 (8p), 32668
+  (16p), 36344 (32p); free: 14220, 16844, 21304, 29574.
+  The free worsts show the deferred-purge smear named in
+  section 1 (1p free worst 26,123,906 against a 14,220
+  median). Boot B (control) pending.
+- Boot B (control), 2026-11-29: header "ICH2 header
+  boot=control probe_pfn=0x25618 arena_base_pfn=0x2ad0
+  arena_pages=131072"; the probe frame sits above the span
+  end (0x22ad0), a stock frame, so the control label is also
+  evidence. Control medians in cycles, alloc: 13810 (1p),
+  32118 (8p), 54846 (16p), 103318 (32p); free: 7364, 14598,
+  24086, 43498. Against Boot A: the control wins the 1-page
+  alloc median by about half, as section 4's concession
+  expected; the sides cross between 1 and 8 pages; at 32
+  pages the serving median is about 2.8x lower. Serving
+  alloc medians span 1.34x across the size range, the
+  control's 7.5x. Both boots' tables are the first
+  work-alike dataset; the p99 and standard deviation the
+  verdict spec names are not in the ICH2 line and remain a
+  separate ruling.
+
+## 8. ICH3 revision (2026-11-29, at Andrew's word the same day)
+
+ICH3 is ICH2 plus one channel: after each set's summary
+line, the set's sorted samples are appended to the read-back
+buffer (twenty values to a line, under an ICH3 samples
+header), so the distributions can be drawn whole and every
+order statistic computed at the desk. The dump never reaches
+printk; the operator reads the proc file into a file on the
+carry drive. The buffer grows to 1 MiB; worst case for the
+full run's samples as text is about 721 KB. If a dump ever
+finds the buffer full, the run ends with "ICH3 abort
+reason=samples-dump-truncated" instead of the done line.
+Desk checks: the object compiles against the staged tree
+with no warnings; its undefined symbols are ICH2's audited
+set plus memcpy and snprintf, both plain exports (snprintf
+at lib/vsprintf.c:2943). Boots A and B re-run under ICH3;
+the ICH2 tables stand as the landmark record.
+Boots A3 and B3 ran the same day; both exports verified at
+the desk (every set 10,000 samples, sorted, reproducing its
+printed summary exactly), the full statistics computed, and
+the distribution curves drawn from the samples.

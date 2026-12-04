@@ -5,8 +5,10 @@
 \usepackage{lmodern}
 \usepackage{hyperref}
 \usepackage{amsmath}
+\usepackage{tikz}
+\usepackage{float}
 
-\title{Debian to Iscandar: Full Speed Ahead!\\[0.6em] \large Installing the RAM}
+\title{Debian to Iscandar: Full Speed Ahead!}
 \author{Andrew Jonathan Fine}
 \date{}
 
@@ -25,299 +27,507 @@ To Jennifer: Everything. Always. Forever.
 
 \newpage
 
-% Composition status and evidence labels are maintained in
-% paper-3-composition.md. No result is stated in this skeleton
-% until its corresponding run has been measured.
-
 \begin{abstract}
-% To be composed after the live experiment has a measured result.
+The first two papers in this series presented Iscandar, a deterministic
+memory allocator of arbitrary radix, and showed by replay of a recorded
+Debian boot load that the design scales to carry that load. This paper
+implements the allocator in a running system. A translation layer in a
+Debian Trixie kernel reroutes the kernel's random-access memory
+allocation calls to Iscandar, which serves them from a 512 MiB arena of
+4 KiB pages, carried in the kernel image in its own section. The buddy
+allocator still serves startup and the page-level needs of the system
+itself. The resulting guest, Fubuki, boots under QEMU to a login and
+runs applications with its allocation calls served by Iscandar. The
+port carries its own instruments: a birth check that keeps the
+allocator shut, leaving Debian to run without it, if its bookkeeping is
+found in a form it will not accept; a declared-load exerciser whose
+runs matched their predictions; and /proc/iscandar, reporting the
+allocator's state and counters throughout. Across fifteen tests the
+refusal and violation counters stood at zero in every test but one,
+whose flaw the counters themselves exposed and a patch corrected. In
+paired timing runs at the vmalloc door, Iscandar's serving times drift
+by a factor of 1.3 as the request size grows thirty-twofold, where the
+buddy system's drifts at a factor of 8.1. The allocator's timing is
+predictable in the same measure at every size.
 \end{abstract}
 
+
 \section*{Statement of the Problem}
-In the prior two papers, [1] and [2], we have devised a deterministic memory allocation and then shown it able to carry a typical boot-time page load on an embedded version of Debian. In this paper we demonstrate the techniques needed to associate the memory allocations with real random-access memory so that our example, Fubuki, can run actual applications at full speed. Iscandar is an embedded allocator, designed for a single processor. We cannot be all things to all people: a memory allocator fit for space and embedded work cannot also be claimed as a fit for a multicore consumer product, and we do not claim it.
+In the prior two papers, [1] and [2], we have devised a deterministic memory allocation system, Iscandar, and then shown it able to carry a typical boot-time page load on an embedded version of Debian. In this paper we set up the calls to translate random-access memory management on a single cpu version of Debian with Iscandar itself so that our example QEMU [3] guest, Fubuki, can run actual applications at full speed.
 
-\section{Introduction}
-% Status: technique overview inserted at Andrew's direction, 2026-11-08.
-% The build and live-run steps are IN PREPARATION or NOT YET RUN;
-% see paper-3-composition.md for the evidence label of each step.
 
-Our techniques are applied in the following order, upon the source
-code making up Fubuki and upon the built ISO that is the system
-under test:
+\section*{Overview}
 
-\begin{enumerate}
-\item \textbf{The sift.} The kernel source tree is searched
-textually for every spelling of the allocator calls, producing a
-census of what can be called.
-\item \textbf{The control trace.} A recorded boot of Fubuki,
-traced from the first instruction available to the tracer, shows
-which of those calls the exercised system actually made.
-\item \textbf{Reconciliation.} The trace is compared against the
-source, and the comparison names the allocator centers: the core
-functions the exercised calls pass through.
-\item \textbf{The compiled subset.} The source census is reduced
-to the subset that Fubuki's own kernel configuration compiles into
-the ISO, each patch point marked compiled in, modular, or absent.
-\item \textbf{The dye.} A distinctive byte pattern is inserted
-into an inlined center and the compiled artifact is scanned for it,
-so the inlined copies that leave no symbol are counted where they
-actually landed.
-\item \textbf{The patch at the centers.} Allocation and free are
-redirected at the centers named above, not at individual call
-sites. The vmalloc address reservation is left stock; its backing
-is the step replaced.
-\item \textbf{The translation layer.} Allocations are associated
-with real random-access memory: the coordinates the allocator
-issues are bound to actual frames, and the inverse binding is run
-on free.
-\item \textbf{The rebuilt ISO.} The image is rebuilt with the
-patched kernel and with a boot service that starts the test
-application without an interactive login.
-\item \textbf{The automatic boot.} The ISO under test is booted
-under QEMU and runs a deterministic page-exercising application at
-full speed, which writes its own ledger of requests and releases.
-\item \textbf{The audit.} The new trace is reconciled against the
-application ledger and against the allocator's own ledger, so that
-every event is accounted for by both sides.
-\end{enumerate}
+A custom version of Debian Trixie [4] is compiled using the Elbe package [5] to create a guest to be loaded and executed under QEMU.\\
 
-\section{Prior Results}
-% Status: SETTLED. One paragraph per paper, drafted 2026-11-08 at
-% Andrew's direction, stetted by him 2026-11-11.
+As shown in Figure 1, the main difference is the appending of a RAM section containing 4KiB storage pages managed by the Iscandar memory allocator. This is what stores working sets for any experimental applications.\\
 
-In \cite{fine2026iscandar} we constructed a deterministic memory
-allocator by formal bijection: an extensible coordinate system is
-mapped onto a two dimensional memory map, so that allocation is the
-computation of coordinates for a run of exactly the requested size,
-and deallocation is the inverse map. At $k=3$ the map covers a cube
-of 32,768 sectors. The search is bounded by construction, the
-placement is exact fit, and a request that cannot be served is
-refused outright, leaving the decision with the caller. The result
-is an allocator whose behavior on any sequence of requests is fixed
-in advance by the sequence itself.
+We also have a translation layer between the end of the usual Debian guest and this extra RAM, where we write functions to intercept the usual Debian memory allocator calls and reroute them to simplified Iscandar equivalents, per the manual shipped along with the Debian operating system.\\
 
-In \cite{fine2026revisited} we extended the construction from
-$k=3$ to $k=4$, composing up to 32 cubes under a beam of 1,048,576
-sectors, and subjected the extension to a recorded load rather than
-a synthetic one. The complete boot of an embedded Debian system,
-Fubuki, was captured from the kernel's own tracepoints: 812,106
-allocations. Replayed through the $k=4$ allocator at a calibration
-of one sector to one page, the load was carried with no refusals
-and no anomalies, at a peak of 56,023 live objects; against a buddy
-system control replayed on the same trace, the peak memory granted
-differed by a fraction of one percent. The same load was afterwards
-carried in an arena of half the size, again with no refusals. Both
-results, however, were obtained with the allocator standing apart
-from the machine: in the first paper within its own pool, in the
-second over a recording. Its allocations had not yet been
-associated with the real memory of a running system.
+The Debian buddy system allocator still exists but is used for Debian-specific system start up and for the page-level needs of the Debian half, such as page cache, user pages, page tables, and device memory operations.\\
 
-\section{The Sift, and its Products}
-% Status: MEASURED (census run 2026-11-07). Andrew's ruling
-% 2026-11-10: the section stands as this five-item outline; the
-% itemize is its settled form, not a placeholder for prose.
+More extensive modification of Debian would be needed to reduce dependence upon the buddy system, which is beyond the purpose of this paper. By the time the system login prompt appears, the calls this paper is about no longer pass through the buddy system, which is what lets the guest show the effects of the exact location of memory pages as chosen by Iscandar's deterministic algorithm. 
+% Memory map figure for "Debian to Iscandar: Full Speed Ahead! (3)", as native LaTeX (TikZ).
+% No PDF needed: paste this whole block into the paper where the figure belongs.
+% Requires \usepackage{tikz} in the preamble.
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[font=\small]
+  % --- Arena: four cubes ---
+  \foreach \i in {0,1,2,3} {
+    \draw[fill=blue!12, draw=black] (0, {6.0 + \i*1.1}) rectangle (4.2, {7.1 + \i*1.1});
+    \draw[fill=yellow!35, draw=black] (0, {6.0 + \i*1.1}) rectangle (0.7, {6.35 + \i*1.1});
+    \node at (2.1, {6.55 + \i*1.1}) {Cube \i};
+  }
+  \draw[draw=black, thick] (0, 6.0) rectangle (4.2, 10.4);
+  \node[anchor=east] at (-0.15, 10.4) {0x40000000};
+  \node[anchor=east] at (-0.15, 6.0) {0x20000000};
+  \node[anchor=west, font=\bfseries] at (4.5, 10.0) {Iscandar (deterministic memory management)};
+  \node[anchor=west, text width=7.4cm] at (4.5, 8.35) {512 MiB, carried in the kernel image in its own section; its pages never reach the buddy allocator. 4 cubes of 32,768 pages; 84 fixture pages pre-marked; 130,988 pages net served};
+
+  % --- Translation layer ---
+  \draw[fill=yellow!35, draw=black] (0, 5.05) rectangle (4.2, 5.5);
+  \node at (2.1, 5.275) {translation layer};
+  \node[anchor=east, font=\itshape] at (-0.15, 5.275) {in kernel image};
+  \node[anchor=west, font=\bfseries] at (4.5, 5.85) {The Translation Layer};
+  \node[anchor=west, text width=7.4cm] at (4.5, 5.0) {%
+    Allocation and Free branches from the kernel text into
+    calls to Iscandar equivalents.};
+
+  % --- Debian ---
+  \draw[fill=gray!25, draw=black] (0, 0) rectangle (4.2, 4.3);
+  \node[anchor=east] at (-0.15, 0) {0x00000000};
+  \node[anchor=west, font=\bfseries] at (4.5, 2.6) {Debian (buddy system memory management)};
+  \node[anchor=west, text width=7.4cm] at (4.5, 1.55) {%
+    Kernel image and initramfs root. 462 MB visible to the
+    buddy allocator at the Test 11 reading, 37 MB used: page
+    cache, user pages, page tables, DMA backings.};
+\end{tikzpicture}}
+\caption{The loadable memory map of the Fubuki QEMU guest. Debian occupies the low half under the buddy allocator. Above it, set off on both sides, sits the translation layer: Allocation and Free branches from the kernel text into calls to Iscandar equivalents. The arena, 512 MiB at 0x20000000, is served by Iscandar; the bottom corner of each cube holds its share of Iscandar's bookkeeping memory, initialized at link time.}
+\label{fig:memory-map}
+\end{figure}
+
+\section{Instrumentation}
+In paper 1, we show through formal methods that Iscandar should perform its mission faithfully of allocating and deallocating memory blocks without permitting collisions between the real space pointers corresponding between memory blocks in the system.\\
+
+In paper 2, by replay of a recorded Debian Trixie start up memory allocation load, we show that Iscandar should be able to handle the same magnitude and randomness of a start up memory allocation load as an existing buddy system.\\
+
+In this paper, we show that connecting most of the buddy system's allocation and free calls in the same Debian Trixie as used in Paper 2, intercepted by our own translation layer of routines and rerouted to Iscandar's equivalents, provides the actual real space pointers needed to make a running operating system.\\
+
+We arrived at this conclusion through a series of debugging instruments of our design, applied incrementally through a series of tests:
 
 \begin{itemize}
-\item It opens with the question the step answers: what can this source ask for, and give back?
-\item Then the method, a textual pass over the tree that takes the spellings as they come, headers and macros included.
-\item Then the findings, which the paper can print as the census itself, with the two facts that give the table its meaning: how skewed the counts are, and how much of the surface is dormant driver mass.
-\item Then the boundary, stated in the section rather than apologized for later: the sift reads text, counts comments, and cannot see inlining, which is exactly why later steps exist.
-\item And it closes with the hand-off: this census is the checklist the control trace will now be audited against.
+
+\item \texttt{Step and cycle timing}: The final patch counts Iscandar's memory bookkeeping steps at its own scanning positions, 132 counter sites, one for each row, plane, sector position, or cube examined, and \texttt{/proc/iscandar} reports the total steps and the worst steps for each class.  
+
+\item \texttt{The Exerciser}: The instrument of declared load, a compiled program whose expectations are fixed in advance, so that its run can be compared to a prediction.
+
+\item \texttt{The Canary}: At startup, Iscandar confirms its own magic number for its data structure, once by its own arithmetic and once through the kernel's pages. If everything agrees, it opens. If anything disagrees, it stays shut and Debian runs without it.
+
+\item \texttt{/proc/iscandar}: A summary of state, counters, class counts, registry, and the refusal and violation counters that every run's verdict rests on.
+
+\item \texttt {GFP-ACCOUNT}: As a test of whether the Iscandar port of Debian Trixie required this flag, we kept a count of the number of times an allocation was made using this flag, and examined this count during a breakpoint.
+
 \end{itemize}
 
-
-\section{The Census, a Byproduct of Earlier Research}
-% Status: MEASURED. Moved out of the Sift section at Andrew's
-% direction, 2026-11-08. Andrew confirmed 2026-11-10: the
-% section's itemized form is its settled form, and it is in the
-% paper as it stands.
-
-The census is the sift's product in durable form: a counted
-inventory of every occurrence the pass found, spelling by spelling,
-across the 59,969 source and header files of the tree, some ten
-million lines. Where the sift is the act of searching, the census
-is the record the search leaves behind, and it is the census, not
-the search, that the later steps consume: the reconciliation audits
-the trace against it, and the compiled subset is a pruning of it.
-The census began as a byproduct of earlier research, a planning
-count taken during the design work that preceded this paper, and is
-promoted here to evidence.
-\begin{itemize}
-\item Its headline figures are these: 77,577 occurrences in the kmalloc family, and 16,559 more across the wider allocator surface.
-\item The distribution is sharply skewed.
-\item A single free spelling, \texttt{kfree}, accounts for 40,597 occurrences and \texttt{kzalloc} for 21,808, while \texttt{kmem\_cache\_alloc}, the door the recorded boot used most, appears only 329 times in the source.
-\item Static abundance and dynamic importance, the census shows at a glance, are different quantities.
-\end{itemize}
-
-\section{The Control Trace}
-% Status: MEASURED (the Fubuki boot trace). Laid down 2026-11-10
-% at Andrew's direction, in the itemized style of the Sift
-% section, from paper-3-control-trace-DRAFT.md.
+We also utilized other tools provided to us:
 
 \begin{itemize}
-\item It opens with the question the step answers: what did this system actually ask for, and give back, in one complete boot?
-\item Then the method, a recorded boot of Fubuki traced from the first instruction available to the tracer, the kmem family armed from the start, the ledger counted inside the guest.
-\item Then the findings, which the paper can print as the trace ledger itself, with the two facts that give it its meaning: the buffer counters prove the count complete, and the size distribution shows a swarm of small objects, not a storm of large ones.
-\item Then the boundary, stated in the section rather than apologized for later: the trace reads the kmem family only, and cannot see the vmalloc or page families, which is exactly why later steps exist.
-\item And it closes with the hand-off: this ledger is the control the reconciliation will now audit against the census.
+\item \texttt{An audit of the manual}:
+Here, we make certain all alloc and free calls listed in it are covered by Iscandar; showing each one has a corresponding Iscandar adaptation call.
+
+This audit is a coverage document built from the kernel's own Memory Allocation Guide, Documentation/core-api/memory-allocation.rst. Every allocation and free call the Guide names was traced to its actual path in the applied tree.
+
+\item \texttt {QEMU monitor photographs}: the bookkeeping span read out of the stopped guest by physical address, before and after the exerciser run, 561,424 bytes each, the outside check that the initialized memory in the running machine is the memory the link step computed.
+
+\item \texttt {Guest's command-line}: For example, "free -m". This reports the buddy allocator's own books: how much memory the buddy system believes the machine has, and how it is being used. 
+
 \end{itemize}
 
-\section{The Reconciliation}
-% Status: RUN and reported. The reconciliation was run as a
-% formal step on 2026-11-10 (data/reconciliation-2026-11-10.md).
-% This updated form, replacing the prediction the section
-% carried from 2026-11-10, was shown to Andrew and stetted by
-% him 2026-11-11. The gaps item's watch point line was
-% corrected the same day under his stet, once his bypass
-% ruling answered it.
+\section{Debugging}
 
 \begin{itemize}
-\item It opens with the question the step answers: of everything the source can do, what did the recorded boot actually do, and through which centers did it do it? The step was run as a formal comparison on 2026-11-10, and this section reports what it found.
-\item Then the method, a comparison of the ledgers: every family of events in the control trace is matched back to its sifted sites in the census, the calls from those sites followed down to the funnels they pass through, and each family's center checked against the compiled subset and, where it exists, the dye. Four instruments, read against each other under the paper's rulings; no new measurement was taken for this step.
-\item Then the dispositions, which are the step's product. Of the twelve family rows the comparison carries, nine end redirected at a named center: the kmalloc spellings, the named caches crossing as requests, the free doors, krealloc by composition, oversize kmalloc at its own center with no exemption, vmalloc with its reservation half stock by design, mempool through its backings, percpu, and gen\_pool. One row ends substrate, the page-direct family, the build's principal declared exception, with DMA-coherent allocations served through it. One ends moot by measured absence, CMA, which Fubuki's build does not contain. The residuals, memblock and vmap and ioremap, stand out of scope by design, and the early-boot prefix stands stock and logged across all families. Every family the sift or the trace brought forward is accounted for in one of those endings; none is left unmentioned.
-\item Then the fact that gives the comparison its shape: static mass and dynamic mass stand inverted. \texttt{kmem\_cache\_alloc}, spelled 329 times in the source, produced 706,419 events in the boot; \texttt{kfree}, spelled 40,597 times, carried 166,390 of the boot's frees against 671,928 through \texttt{kmem\_cache\_free}. The reconciliation follows the trace for load and the sift for coverage.
-\item Then the check the step ran on its own inputs: 812,106 allocations, less 754,350 matched frees, less 56,020 objects live at the end, equals 1,736, exactly the trace's replaced-pointer figure; and the trace's size histogram sums to its own total without remainder. The ledgers agree with themselves before they are asked to agree with each other.
-\item Then the gaps, recorded rather than papered over: the dye's eight compiled expansions against the sift's six source call sites, accounted exactly, the instruments measuring different quantities; the families no runtime count reaches, vmalloc, page-direct, oversize as a split, percpu, gen\_pool, and the cross-center doors, whose rows rest on the source-side instruments alone; the absent figures, no sift count for krealloc or the gen\_pool spellings, no split of named caches from size caches inside the 706,419, no stated value of \texttt{KMALLOC\_MAX\_CACHE\_SIZE} for this build; the version skew, 6.12.116 evidence read against a 6.12.107 configuration and kernel; gen\_pool's served set, in scope and unnamed by any input; and the watch point, \texttt{alloc\_slab\_page}, settled by no input and answered by ruling once the question was put plainly: bypass outright, SLUB keeping no bookkeeping over Iscandar grants.
-\item And it closes with the hand-off: the centers this comparison certifies are the patch points, and the compiled subset says which of them Fubuki's own kernel actually builds.
+
+    \item \texttt {Test 1}: died on launch configuration alone, root device wrong. Nothing about Iscandar's memory bookkeeping. Patches 0001 - 0005 applied.
+    \item \texttt {Test 2}: the degrade proof. Iscandar bookkeeping initialized, found its own data structure in a form it would not accept, and declined to open, and Debian ran without it. Stock allocator served pages, guest reached login, /proc/iscandar read state closed, count 84. Question answered: does it fail closed? Patch 0006 applied.
+    \item \texttt {Test 3 (patch 0006)}: canary passed, Iscandar bookkeeping began serving for the first time. Then one fault class: the glue tested a free's status against the wrong success code, sound frees counted as violations, panic at uid\_cache. Patch 0007 applied.
+    \item \texttt {Test 4 (0007)}: ready, then a silent ENOMEM wall. Registration hook had missed the boot caches entirely. Patch 0008 applied.
+    \item \texttt {Test 5 (0008)}: past cache creation. Two leaks of one kind: \_\_ksize and the initramfs allocations, introspection and contract seams. Patch 0009 applied.
+    \item \texttt {Test 6 (0009)}: bad page state. The vmalloc free door range-tested the wrong address range and handed arena pages to the stock free. Patch 0010 applied.
+    \item \texttt {Test 7 (0010)}: the bad page state class closed, no recurrence anywhere in the log; Iscandar bookkeeping ready and serving. The boot then wedged in userspace: systemd spinning in the tty echo path, watchdog dumps from 184 seconds onward, the echo loop's tail counter climbing steadily between dumps. No findings against Iscandar bookkeeping after it reached ready. Cause unknown at this boot.
+    \item \texttt {Test 8 (0010 relaunched)}: wedged again on the same signature, faster. A forensic session at the monitor: the tty's grant frozen after birth, a foreign span of about 4,150 bytes written once across its first two pages, page three and tail intact. Born holding another object's remains: the vmalloc door had dropped \_\_GFP\_ZERO, serving unzeroed memory to a caller that required zeroed. Patches 0011 - 0012 applied.
+    \item \texttt {Test 9 (0012)}: a deliberate instrumented boot, no fault hunt: the ACCOUNT census, 10,595 accounted allocations counted at breakpoints.
+    \item \texttt {Test 10}: clean boot to the graphical target and login, Iscandar bookkeeping is serving pages as normal. 
+    \item \texttt {Test 11}: the hostile exerciser run, prediction matched to the page, photographs, pre and post readings. Patch 0013 applied.
+    \item \texttt{Test 12 (0013)}: the instrumented build. Boot A, Fubuki serving: /proc/iscandar gains total and worst steps per class; count 45,135 at login, refusals 0, violations 0. The exerciser run repeated and matched Test 11 exactly. Nano recorded 1,457,302 calls and 24,998,413 steps in all; the worst whole call took 2,273 steps across its cube scans, the per-cube ceiling of 1,056 intact. The cycle harness produced no timings in either boot: it read /proc/iscandar with a kernel read, which the kernel refuses on a seq\_file, and aborted; the paired timing comparison waited for a later harness. After the readings were banked, the boot faulted: systemd-udevd writing through a slab grant to a page whose entry in the kernel image mapping the module loader's hardening had set read-only, and which init had freed to the pool without restoring. The placement books were exact throughout: /proc/iscandar stood ready after the fault, violations still 0. A borrowed page had not been restored. Patch 0014 applied.
+
+    \item \texttt{Test 13 (0014)}: dynamic page repair. Clean boot to login, borrowed pages restored on free. The Test 12 fault class did not recur. 
+
+    \item \texttt{Test 14 (0014, corrected)}: Dynamic page repair plus the page steal compensation.
+
+    \item \texttt{Test 15 (0015)}: plug-and-play for supporting field testing, the USB and storage stack promoted from modules to built-in, ten symbols. An SD card handed to the running guest was mounted at /home by hand; a proof file written and read back in the guest was read again on the host from the card itself.
+    
+
+    
 \end{itemize}
 
-\section{The Compiled Subset}
-% Status: MEASURED 2026-11-10. The enumeration artifact stands
-% in data/ (compiled-subset-2026-11-10.md). Laid down 2026-11-10
-% at Andrew's direction, in the itemized style of the Sift
-% section, after being shown to him in draft.
+\section{Patches}
 
 \begin{itemize}
-\item It opens with the question the step answers: of the centers the reconciliation certifies in the source, which ones does Fubuki's own kernel actually build?
-\item Then the method, a reading of two artifacts against each other: every patch point is mapped to the object file that compiles it and the configuration symbol that gates that object, from the kernel's own Makefiles, and the symbols are then read from Fubuki's configuration, each point marked compiled in, modular, or absent.
-\item Then the findings, which the paper can print as the enumeration itself, with the fact that gives it its meaning: every first-ring center is compiled in, and nothing in the set is modular, so the subset Fubuki builds is the patch list entire, less one point. \texttt{cma\_alloc} is absent, its symbol unset in her configuration, and her DMA path runs through the direct allocator instead.
-\item Then the boundary, stated in the section rather than apologized for later: the gating evidence is read from the 6.12.116 tree while the configuration is 6.12.107, the build's own exported copy, checked byte for byte against the image's kernel on 2026-11-12; the enumeration was first read against the 6.12.113 stock package config, and its eight gating symbols were re-read against the build's copy the same day, every one agreeing. The enumeration also works at the granularity of object files, so the one inlined center's presence in the artifact is the next step's question, not this one's.
-\item And it closes with the hand-off: this pruned list is what the dye will now audit in the compiled artifact, and it is the exact set of centers the patch will touch.
+
+These were the patches made to the Debian Trixie kernel resulting in the final version of Fubuki. Five patches build the port (0001 to 0005). Seven are the staircase's fixes: 0006 to 0011, each closing the fault its test exposed, and 0014, which restores borrowed pages on free. Two are pure instruments changing no behavior (0012 and 0013). One is a configuration fragment only (0015), promoting ten symbols from modules to built-in.
+
+\item \texttt {0001, kernel core.} Made in mm/iscandar/core.c (new), with include/linux/iscandar.h, the linker script, and the Makefiles. The layer itself: Iscandar's memory bookkeeping, the cache registry, the canary, the section discipline, iscandar\_alloc and iscandar\_free, the latency ledger, and /proc/iscandar.
+\item \texttt {0002, slab centers.} mm/slub.c. The slab doors at the allocation centers, and the alloc\_slab\_page bypass watch counter.
+\item \texttt {0003, cache setup.} mm/slab\_common.c. Cache registration at creation, the hook as first placed in \_\_kmem\_cache\_create\_args (0008 later moves it).
+\item \texttt {0004, vmalloc backing.} mm/vmalloc.c. The vmalloc door: an area's backing replaced with one exact-fit Iscandar run, and the vfree range decision. This is also the patch whose door dropped \_\_GFP\_ZERO, the fault 0011 later closes.
+\item \texttt {0005, second ring and bulk.} mm/slub.c, mm/percpu.c, lib/genalloc.c. The second ring of doors: the bulk allocation funnel, the percpu doors, and the gen\_pool doors gated on the backing rule.
+\item \texttt {0006, registry form check.} mm/iscandar/core.c. Replaces the born-empty registry assertion with a form check. Test 2's fix.
+\item \texttt {0007, beam free gear success}. mm/iscandar/core.c. iscandar\_free tests beam\_free's status against K4\_GEAR\_SUCCESS, the gear convention, not K4\_SUCCESS. Test 3's fix.
+\item \texttt {0008, register at cache create}. mm/slab\_common.c, mm/slub.c. Registration moved to the exit of do\_kmem\_cache\_create, following the boot caches across bootstrap as their identity changes. Test 4's fix.
+\item \texttt {0009, aligned grants and ksize}. mm/iscandar/core.c, include/linux/iscandar.h,\\ 
+mm/slab\_common.c, mm/slub.c. The alignment term on grants, and the \_\_ksize introspection door. Test 5's fix.
+\item \texttt {0010, vmalloc free by pages}. mm/vmalloc.c, with mm/iscandar/core.c and the header. The vfree door decides by the area's pages, not by range-testing the vmalloc address against the arena. Test 6's fix.
+\item \texttt {0011, vmalloc zero term}. mm/vmalloc.c. The vmalloc door honors \_\_GFP\_ZERO, zeroing the grant before it is handed out. Test 8's fix.
+\item \texttt {0012, account breakpoint pads}. mm/slub.c, mm/percpu.c, mm/vmalloc.c. Breakpointable pads at the three ACCOUNT seats, slab\_alloc\_node, pcpu\_alloc, and \\
+vm\_area\_alloc\_pages, with no Iscandar call at any of them. Test 9's instrument, not a fix.
+\item \texttt {0013, step counters}. Iscandar's memory bookkeeping files under mm/iscandar/ (132 counter sites, a new iscandar\_steps.h, the result structs, Beam, and core.c's ledgers and /proc line).
+\item \texttt {0014, dynamic page repair}. mm/iscandar/core.c. Inside iscandar\_free, each page's table entry is compared against the entry its arena address must hold; a differing entry is rewritten and the translation flushed, repairs incremented; no entry, or an unwritable level, fails closed with repairs\_failed and violations incremented.
+\item \texttt {0015, plug-and-play}. A configuration fragment, no code: ten symbols promoted from modules to built-in, the USB core and xHCI host controller, SCSI, the disk and USB storage drivers, UAS, and the FAT filesystems; ext4 already built in. The bench config is modular where the desk config was not. 
+
+
 \end{itemize}
 
-\section{Patch Points}
-% Status: the full list stands in paper-3-patch-points-DRAFT.md,
-% every function verified by grep against Linux 6.12.116 with
-% file and line, and pruned by the compiled subset (section 7).
-% Laid down 2026-11-10 at Andrew's direction, in the itemized
-% style of the Sift section, after being shown to him in draft.
-% Method provenance, at his correction the same day: the method
-% was arrived at as a thought experiment.
-
-\begin{itemize}
-\item It opens with the question the step answers: at which exact centers, named function by function, will the running kernel be redirected, so that every allocation spelling is served without patching a single call site?
-\item Then the method, arrived at as a thought experiment: the recorded trace is all we need as the control; compare it against the source and patch there, at the allocator centers the spellings funnel into.
-\item Then the findings, which the paper can print as the list itself, in its families: the slab core, six points around the one funnel, \texttt{slab\_alloc\_node}, with the oversize door named separately because it never touches the funnel; the vmalloc center, where the address reservation stays stock and only the page-by-page backing is replaced; the page allocator, held in the second ring; the side centers that follow their backing; and the doors that need no patch of their own because both their centers are patched. The list also carries the naming fact of this kernel: nearly every allocation door is a \texttt{\_noprof} symbol behind \texttt{alloc\_hooks()}, while the free doors keep their plain names.
-\item Then the boundary, stated in the section rather than apologized for later: the list is verified against 6.12.116 while Fubuki's kernel is 6.12.107; the vmalloc and page families rest on the sift alone until a second trace arms them; memblock and the address-space-only mappings are named as out of scope, so the completeness claim can state its own edge; and three design rulings remain open and are recorded as open: the page allocator as substrate or bypassed, the oversize kmalloc door patched separately or left page-backed, and how cache geometries are represented at the funnel.
-\item And it closes with the hand-off: one point on this list is an inlined helper that leaves no symbol in the compiled kernel, and the dye test, which follows, is the audit that finds its copies in the artifact.
-\end{itemize}
-
-\section{The Dye Test}
-% Status: MEASURED 2026-11-08 on Linux 6.12.116, mm/slub.o;
-% the artifact stands in data/ (dye-test-2026-11-08.md). The
-% experiment is the author's, proposed from his experience
-% debugging embedded systems. Laid down 2026-11-10 at Andrew's
-% direction, in the itemized style of the Sift section, after
-% the gates formulation was discussed and approved in chat.
-
-\begin{itemize}
-\item It opens with the question the step answers: can a gate be missing between the source and the executable? A gate is a function every request of some family must pass through, and this kernel carries whole pieces of its allocator as code in header files: the kmalloc dispatch is inline logic in a header, and the funnel itself, \texttt{slab\_alloc\_node}, is a static inline helper. Such code leaves no symbol in the compiled artifact, so a symbol audit can neither confirm the gate was compiled nor count the copies the compiler made of it.
-\item Then the method, an experiment proposed by the author from experience debugging embedded systems: a distinctive byte pattern, the dye, is planted in the gate's body in the source, emitted so the optimizer cannot delete it, a second pattern is planted as a control in an ordinary non-inlined function, the object is compiled, and the artifact is scanned for both patterns. A gate can be missing outright, the pattern nowhere, or missing in part, fewer copies than the source predicts, which would mean a path that reaches allocation without passing the gate.
-\item Then the findings, which locate anything missing down to the least particular, one expansion of one gate: the gate's dye appears 8 times in the object, all in \texttt{.text}, each copy inside a named exported wrapper, against 6 call sites in the source. The excess is accounted for exactly: five sites sit directly in exported wrappers, and the sixth sits inside an inline helper that was itself expanded into three wrappers, so 5 + 3 = 8. The control dye appears exactly once, and a baseline object built from an unmodified file contains neither pattern.
-\item Then the boundary, stated in the section rather than apologized for later: the run covers one object file of a defconfig build and boots nothing; its conditions, SLUB built in with SLUB\_TINY unset, are the conditions the compiled subset found in Fubuki's own configuration, so the reading transfers to her build class; and the audit is of the one inlined gate, the remaining centers being named symbols that a symbol audit reaches directly.
-\item And it closes with the hand-off: the compiled-artifact leg of the completeness evidence is in hand. The sift reads the source, the trace reads the running system, and the dye reads the artifact, and the three agree on the centers. What remains is the run itself, and the sections turn to it.
-\end{itemize}
-
-\section{Automatic Boot and the Page Exerciser}
-% Status: DESIGNED, NOT YET EXECUTED; resolved as stet by
-% Andrew 2026-11-11. The step's design is recorded in the
-% composition ledger. The exerciser's pattern was finished
-% 2026-11-11 (paper-3-exerciser-pattern.md: scale factor 16,
-% the two largest classes as anchors) and implemented as a
-% boot-up application (exerciser/ in this repo). Its exact
-% counts enter the paper later, as part of the prediction
-% sheet itself. Laid down 2026-11-10 at Andrew's direction,
-% in the itemized style of the Sift section.
-
-\begin{itemize}
-\item It opens with the question the step answers: how do you run the patched system so that the evidence is complete, repeatable, and untouched by human timing, and so that part of the load is known exactly in advance?
-\item Then the arrangement: the patched Fubuki boots unattended under QEMU at 512 MB, with the page tracepoints armed from t=0; a boot service runs the exerciser; and the finish step exports the trace and the exerciser's ledger and shuts the guest down. Two workloads share the boot: the system's own startup, uncontrolled, and the exerciser, controlled to the last allocation.
-\item Then the exerciser itself: a fixed program of page allocations in classes from 1 to 128 pages, arranged in phases, a build-up, a partial release that leaves anchors standing, churn cycles that re-allocate exactly what was released, and a final drain to zero. It writes its own ledger as it runs. It opens with a console menu under a 10-second timeout whose default is the standard run, the extended run with more churn standing as the second option, because the evidence boot is unattended and the menu exists for the rehearsals.
-\item Then the discipline that gives the step its force: because the program is fixed, a prediction sheet is computed from the program alone before any run, counts, sizes, peak, and end state, and the audit will print predicted against actual. The prediction is never edited after a run; a mismatch is a finding.
-\item Then the boundary, stated in the section rather than apologized for later: this step is designed, not yet executed; first rehearsals run in a stand-in guest, and the evidence run uses the ELBE-built Fubuki image, preserving its lineage; and the exerciser's page-level requests are served through the page allocator, which stands underneath as substrate by ruling, and its results are read in that light.
-\item And it closes with the hand-off: the boot produces the trace and the ledger; the audit, the paper's last step, is where they are read against the prediction and against the control.
-\end{itemize}
-
-\section{Live Interposition}
-% Status: NOT YET BUILT. This section is design only, written
-% 2026-11-10 at Andrew's direction after discussion; the build
-% itself is deferred by his decision of the same day, gated on
-% his design rulings and the reconciliation run. Standing
-% discipline from the composition ledger: no sentence in the
-% paper describes any part of this step as working until the
-% corresponding run has been measured.
-
-\begin{itemize}
-\item It opens with the question the step answers: can Iscandar serve a running kernel's requests as they occur, in real time, in place of the allocators the kernel was built with? The earlier papers replayed a recorded trace offline; this step is the live form of the same claim, the allocator interposed between the kernel's callers and the kernel's memory.
-\item Then the arrangement, three parts: the patch at the selected centers of section 8; the bridge from the patched system to the Iscandar arena; and the translation layer, which the design places in user space, between the two.
-\item Then the translation discipline, the step's spine: Iscandar grants coordinates, not addresses, and the kernel cannot dereference a coordinate, so every grant crosses the bridge twice in its life, forward at allocation, when the coordinate becomes an actual pointer the caller can use, and backward at the free door, when the pointer is translated back and the bijection runs in reverse to return the run.
-\item Then the two problems the design records inside this step: the named caches, which carry object size, alignment, and sometimes a constructor, so the design must state how a cache is represented on the Iscandar side before the funnel can serve it; and early boot, since the kernel allocates from its first breath and interposition cannot serve before the arena stands, so either the arena is raised before the first redirected call, or the earliest calls pass through stock and are logged as such. Both stand open at this writing, awaiting the author's rulings.
-\item Then the failure semantics: Iscandar refuses the request and the caller decides; it does not get lost, throw, or terminate abnormally. A kernel allocation site already knows how to hear a refusal, a null return being an ordinary event under memory pressure, so the patch maps the refusal onto the kernel's own failure semantics, and no other outcome crosses the bridge.
-\item Then the boundary, stated in the section rather than apologized for later: none of this is built yet. The section is a design, and the paper claims for it only that the centers are named, the discipline is stated, and the open problems are recorded as open.
-\item And it closes with the hand-off: when this step is built and the boot of section 10 runs on the patched kernel, the measurements that follow are the paper's evidence, and the audit reads them against the prediction and the control.
-\end{itemize}
-
-Detectability was designed in, on the same principle as the allocator itself: a failure returns a status at a named place, and nothing proceeds on an unexamined assumption. Before the system is built, an entry check of eleven parts runs on the build machine. It compiles the layer and the exerciser; regenerates the build constants and requires them unchanged, every constant having one home in the shared header; checks each constant's value against the compile-time map; verifies that the boot image's manifest names files that exist and that its inline copies match their files of record byte for byte; runs the layer's self-test, a replay of the recorded request shapes that ends only when every cube's count and ledger stand back at their fixture values, with the invariant violations counted and their number predicted in advance; runs the exerciser against a prediction sheet written before the run (5,072 allocations and frees, a peak of 9,216 live pages, an end state of zero); and asserts that no bridge constant is defined outside the shared header, that every patch center is named in the patch set, that every unserved family is listed as unserved, and that the boot units stand in their designed order.
-
-At boot, the checks continue in sequence. The kernel's arena self-check writes a pattern through an offset's kernel pointer and reads it back through the offset's page, and reports the result where any reader can see it. The bridge refuses the raise until the layer's control block carries the expected magic and version, so the raise command itself is the probe, and the bridge's posture (its state, its prefix counters exact whether or not the detail log has filled, its timeouts, its latency accumulators) is readable in one place at any moment. The boot chain is ordered so that a failed step stops its dependents: the exerciser requires the raise, and the raise requires the canary, so a failed startup yields no evidence that resembles a successful run. An error in the design therefore has eleven gates to pass before the kernel boots, and a named checkpoint to fail at after it does.
-
-A caution at the macro scale. The results of the earlier papers concern the allocator itself: given the arena as specified, the mapping is a bijection and the accounting is exact. They say nothing about whether the arena as specified is the arena as built. The bridge binds the engine to physical spans whose addresses arrive as boot parameters, and every check the kernel performs on its own binding shares the kernel's premise about those spans, so a wrong premise validates itself. The discipline adopted here is a cross-boundary canary. Before the raise, the layer writes a known pattern through its own mapping of the arena and the kernel reads it back through the direct map; the kernel then writes a second pattern for the layer to read. Only when both directions agree is the premise treated as measured rather than assumed. The theorems work. At this scale, however, a theorem's hypotheses are physical facts, and a physical fact requires a witness that does not share it.
-
-\section{Accommodations for Operating System as an Application}
-% Status: written 2026-11-10 at Andrew's direction, recording the
-% concessions the PC rig makes in simulating the real system's
-% ROM and SRAM, so the claims can be read at their true width.
-% Retitled and extended 2026-11-11 at Andrew's direction: the
-% extent ledger, the relocated areas, and the compile-time map
-% fixtures, from the design session of that day.
-
-\begin{itemize}
-\item It opens by naming the situation plainly: the live arrangement of the preceding section runs on a PC, and two of its components are simulations of hardware a real system would carry as parts: read-only memory holding the oracle tables, and static memory holding the arena. The concessions are recorded here so that no reader mistakes the rig for the machine.
-\item Then the tables. In a real system the oracle tables reside in ROM or in flash, written once and read forever, as they began in the author's 80188 design, where the tables were ROMs. On the PC they are files mapped read-only by mmap, and the serving code has no write path to them, a rule enforced by the mapping itself, as the ROM enforces it in hardware.
-\item Then the arena. In a real system the arena is a static memory chip mapped at a fixed address, and an Iscandar coordinate is an offset into that chip; the mapping never moves. On the PC the arena is raised by mmap and is backed by ordinary pages granted by the page allocator, whose involvement ends at that raise: every grant, placement, and refusal inside the arena is Iscandar's alone.
-\item Then the substrate, and the boundary of what was replaced. In the rig the stock page allocator supplies the arena's pages, standing in for the bulk memory a real system presents as a device; it hands the arena over and withdraws, and it parcels nothing for any caller. Its further duties, reclaim, watermarks, and the feeding of the page cache and of user processes, are a PC operating system's virtual-memory duties, not an allocator's charter, and they were never among the things this paper replaces. What the paper replaces is every allocator the kernel names; the substrate is named here so that replacement is not misread as wider, or narrower, than it is.
-\item Then what Iscandar is not, stated against its own home ground. An RTOS, the class of system Iscandar was first built for, is not required to provide virtual memory at all: no per-process address spaces, no demand paging, no page cache, no reclaim, and those absences are no defect in it, because its contract never promised them. Iscandar is not a virtual memory replacement and does not attempt one: it translates no addresses and administers no address spaces. Where a virtual memory system exists, as in the kernel under test, it stays, stock and untouched; where none exists, none is missed. Iscandar's whole charter is allocation, the deterministic and exact parcelling of a store of memory, with a refusal when the store cannot serve. Nothing in this paper should be read as claiming more for it than that charter, or less.
-\item Then the accommodations the operating system itself exacts, beginning with the length a real pointer destroys. A CPUPointer carries its base and its length in the one word; a real pointer, which is what the kernel's callers hold, carries its base in its offset and the length nowhere. So the arrangement keeps an extent ledger: one bin per page of each cube, and at grant time the length of the grant that starts at that page is stuffed into its bin. Deallocation runs the address math in reverse, cube and start page recovered by division, reads the length back out of the bin, and so completes the CPUPointer the engine's free path requires. The shadows of live grants never collide, because a granted page is never issued again, and so every bin has at most one live writer, by construction. The ledger is no part of Iscandar: in the allocator's original RTOS applications the word circulates whole in the caller's hands, the covenant intact, and no ledger exists or is needed. It is part of the price of supporting a full operating system, charged to this paper's setting and to nothing else.
-\item Then the cache registry, seated with the ledger among the fixtures. A named cache crosses the bridge as a request, size and alignment only, and its bookkeeping lives in the translation layer; the registry is that bookkeeping's record, one entry for each cache the kernel creates. It is data about the served world, not part of the serving machinery, so it does not sit with the layer's own working memory, which stands reserved outside the arena: it is seated inside the governed memory at the raise, among the fixtures, under a hard cap. The compiled subset fixes how many caches Fubuki's configuration can create, and the registry is sized to that count when the build is drawn. A creation that would pass the cap is refused, and the refusal is a finding, not a fallback.
-\item Then the standing of these accommodations, stated once. None of them is an invention of this paper. The relocation of overhead into the memory the allocator governs belongs to the original design: on the 80188 the tables were placed at the beginning of the SRAM and marked by hand, inside the very store they served. What this paper adds is reach, not concept. The concept is expanded here to cover an operating system as an application of the allocator, the kernel standing in the posture of the original applications, differing only in that its callers hold real pointers where the original callers held the word itself, and so pay, in the ledger, the one price that difference exacts.
-\item Then where that price is paid: inside the store itself, in the manner of the author's 80188 design, where the arena tables were relocated into the beginning of the SRAM and their sectors and counts marked manually. Each cube carries one relocated area at its head, standing at the cube's base address in the simulated SRAM, which is the SRAM base plus the cube's number times a cube's span, the correspondence being arithmetic throughout. The area is pre-allocated at the raise, before serving begins, and its sectors and counts are marked by hand, so the cube's books open already balanced. It holds the cube's slice of the extent ledger, sixteen pages, and the cube's maps and counters, three pages: nineteen pages of the cube's 32,768, 76 pages of the arena's 131,072; with the cache registry's eight pages seated in cube 0, the fixtures stand at 84 pages in all, and the served capacity net at 130,988 pages. One area per cube, and nothing of a cube's fixture in another cube's space, so that a severe failure in a cube is diagnosed from that cube's one area, in a single reading.
-\item Then the fixtures of the machine. The translation layer's own working memory, which cannot be taken from the doors it serves without closing a circle, and the bridge channel between the patched kernel and the layer, which lives in neither side's allocation, are not found at runtime and not negotiated at boot. Both stand reserved in Fubuki's compile-time memory map, at the addresses the build states, so that a mismatch between the patch and the map fails the build rather than the boot. The arrangement is thereby specific to this build and its map; the specificity is recorded here, with the reserved sizes, as one of the accommodations, and porting the arrangement to another kernel means drawing that kernel's map the same way.
-\item Then what the concessions preserve: a fixed mapping, read-only tables, uniform lookup, exact-fit grants, and the refusal semantics. These are the properties on which the paper's claims about correctness and freedom from panic rest, and the simulation preserves each of them.
-\item Then what they do not preserve: timing. Pages of DRAM behind a mapping do not behave as static memory behaves, and no figure in the Measurements is an SRAM figure. Speed is reported there as record, and bears on the verdict only by contributing to a panic, as the Discussion fixes.
-\item And it closes with the width of the claim, stated once: the paper's conclusions concern allocation behavior, which the simulation preserves entire. It draws no conclusion about hardware timing, which the simulation does not preserve at all.
-\end{itemize}
 
 \section{Measurements}
-% Status: quantities to be fixed before the live run.
 
-\section{Discussion}
-% Status: criterion fixed in advance (2026-11-10); verdict left blank until the live run is measured.
+% Measurements integration, READER-CUT (2026-11-30, supersedes
+% the instrument-by-instrument version). Organized by the
+% questions a reader brings, in the order they ask them. No
+% contribution bookkeeping: the numbers carry it.
+% Paste order: after section 4's opening, in this sequence.
+% The existing method bullets can stay as the section's tail
+% or be trimmed; the pasted gap-analysis paragraph comes out.
 
-\begin{itemize}
-\item It opens by fixing the criterion in advance, before any run exists to be judged: the main criterion is whether this is a direct replacement, and whether it runs without a panic.
-\item Then it defines direct replacement strictly: same kernel, same configuration, same boot, same workload, the allocators exchanged at the centers and nothing else altered to make the exchange survivable. Any exemption, if one is forced on us, is named, and the claim shrinks to fit it.
-\item Then it fixes what the replacement is: the C transcription of the engine, not the Python model. The Python code serves only to generate the oracle outputs against which the C is admitted; no Python runs in the serving arrangement. A run served by the Python model would therefore not meet the direct replacement criterion, whatever its other results.
-\item Then the second half: the patched system boots unattended, reaches the finish step, the exerciser completes, the evidence exports, and the guest shuts down clean, no panic, no oops, no invariant violation. A panic ends the claim for that run outright; it is not averaged into anything.
-\item Then the subordinate quantities, placed where they belong: speed and paging coverage are reported in the Measurements and discussed here only as record, and either can affect the verdict only by contributing to a panic. The paper does not grade the run on them.
-\item Then what a pass would mean, stated modestly in advance: the claim of the first two papers, support by replay, would become support in place, for this kernel, this configuration, and this workload, and no wider.
-\item And it closes with the verdict left blank, deliberately: this section will be completed from the run's record, and not before.
-\end{itemize}
+% --- 1. It served a running system ---
+
+We measured on a running Debian system.\\ 
+
+Note that some pages in the Iscandar data structure are already allocated in advance.\\
+
+Memory bookkeeping in sector occupancy map and sector counts are marked taken before serving begins and are never handed out, which is why every census count includes these 84 "fixture pages" plus the live pages actually allocated.\\
+
+The allocated page census readings
+from /proc/iscandar, upon reaching the login prompt unless otherwise noted, are as follows:
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+Test 10 & 69,084 (84 + 69,000) \\
+Test 11 & 44,657 before the exerciser run; 96,320 after \\
+        & (one boot, two readings) \\
+Test 12 & 45,135; 46,250 after the exerciser \\
+Test 13 & 44,973 at the end \\
+Test 14 & 45,091; 45,028 at the end \\
+Test 15 & 46,728; 48,695 at the end \\
+\end{tabular}
+\end{center}
+
+A refusal is a request the layer turned away rather than serve: an allocation it would not grant, like the \_\_GFP\_NOFAIL requests it refuses by design, counted instead of being silently passed somewhere else.\\
+
+A violation is an inconsistency the layer's own checks caught in its books: a free that does not check out against the placement record, a page whose table entry could not be restored. Test 3's whole fault was sound frees being miscounted as violations.\\
+
+In all fifteen tests, except for Test 3, the layer never turned away a request and never caught an inconsistency in its own records. Both counters were zero every single time anyone looked. The counts in Test 3 helped expose a flaw in the translation layer's own checking of a free, which patch 0007 corrected.\\
+
+The exerciser phase of the testing during Tests 11 through 14 is a program whose workload is written down before it runs, so the result can be predicted in advance. It asked for memory pages 5,072 times and gave it back 5,072 times. At its busiest it held 9,216 pages at once; at the end it held none.\\ 
+
+
+% --- 2. How fast, in this venue's numbers ---
+
+The timing harness ran after Test 15, in two unnumbered boots on the final build: a serving boot, and a control boot with the layer held out. At each of four sizes it first ran 1,000 warm-up pairs, then 10,000 timed allocation and free pairs. The medians, in cycles of the QEMU
+guest's simulated processor:
+
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+ & 1 page & 8 pages & 16 pages & 32 pages \\
+Serving, allocation & 27,620 & 29,018 & 30,966 & 35,950 \\
+Serving, free & 14,038 & 16,888 & 20,508 & 28,602 \\
+Control, allocation & 12,608 & 31,948 & 55,518 & 101,832 \\
+Control, free & 6,772 & 14,612 & 24,420 & 43,962 \\
+\end{tabular}
+\end{center}
+
+What the above show, before
+any normalization: across a 32-fold range of request size the
+serving allocation median moves from 27,620 to 35,950 cycles,
+a factor of 1.3, while the control's moves from 12,608 to
+101,832, a factor of 8.1.\\
+
+% --- 3. The bound held in the running kernel ---
+
+The step counters read Iscandar's memory bookkeeping's own scanning work. In
+Test 12, nano recorded 1,457,302 calls and 24,998,413 steps in
+all, the worst whole call taking 2,273 steps across its cube
+scans; in Test 14, 1,722,558 calls, 29,076,726 steps, worst
+610. The per-cube ceiling of 1,056 steps held throughout, far
+under the analytic whole-call bound of 799,112 steps from
+Paper 1. The bound is not assumed in the running kernel; it is
+counted.\\
+
+% --- 4. The witnesses agree ---
+
+Two checks stand outside the layer's own books. At the Test 11
+reading, free -m reported the buddy system's memory as 462 MB
+total and 37 MB used, the outside account of the same moment
+/proc/iscandar was reporting from inside. And the QEMU monitor
+photographs, the bookkeeping span read out of the stopped
+guest before and after the exerciser run, 561,424 bytes each,
+showed the initialized memory in the running machine to be the
+memory the link step computed.
+
+
+\section{Statistics}
+
+
+\subsection{Allocation}
+
+% --- allocation figure ---
+\begin{figure}[H]
+\centering
+\definecolor{iscandarblue}{rgb}{0.05,0.35,1.0}
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}
+\begin{scope}[shift={(0.0,0.0)}]
+\node[anchor=south west] at (0,2.68) {\small 1 page};
+\draw[gray!30,thin] (2.24,0) -- (2.24,2.6);
+\node[anchor=north] at (2.24,-0.28) {\scriptsize $10^0$};
+\draw (2.24,0) -- (2.24,-0.07);
+\draw[gray!30,thin] (5.22,0) -- (5.22,2.6);
+\node[anchor=north] at (5.22,-0.28) {\scriptsize $10^1$};
+\draw (5.22,0) -- (5.22,-0.07);
+\draw[gray!30,thin] (8.20,0) -- (8.20,2.6);
+\node[anchor=north] at (8.20,-0.28) {\scriptsize $10^2$};
+\draw (8.20,0) -- (8.20,-0.07);
+\draw (0,0.00) -- (-0.07,0.00);
+\node[anchor=east] at (-0.12,0.00) {\scriptsize 0\%};
+\draw (0,1.30) -- (-0.07,1.30);
+\node[anchor=east] at (-0.12,1.30) {\scriptsize 45\%};
+\draw (0,2.60) -- (-0.07,2.60);
+\node[anchor=east] at (-0.12,2.60) {\scriptsize 90\%};
+\draw[black,dashed,thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,1.754) -- (1.118,1.754) -- (1.118,0.517) -- (1.491,0.517) -- (1.491,0.406) -- (1.864,0.406) -- (1.864,0.118) -- (2.236,0.118) -- (2.236,0.050) -- (2.609,0.050) -- (2.609,0.027) -- (2.982,0.027) -- (2.982,0.006) -- (3.355,0.006) -- (3.355,0.003) -- (3.727,0.003) -- (3.727,0.004) -- (4.100,0.004) -- (4.100,0.001) -- (4.473,0.001) -- (4.473,0.001) -- (4.845,0.001) -- (4.845,0.001) -- (5.218,0.001) -- (5.218,0.000) -- (5.591,0.000) -- (5.591,0.001) -- (5.964,0.001) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.000) -- (8.200,0.000) -- (8.20,0);
+\draw[iscandarblue,very thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,2.335) -- (2.236,2.335) -- (2.236,0.205) -- (2.609,0.205) -- (2.609,0.221) -- (2.982,0.221) -- (2.982,0.068) -- (3.355,0.068) -- (3.355,0.028) -- (3.727,0.028) -- (3.727,0.014) -- (4.100,0.014) -- (4.100,0.009) -- (4.473,0.009) -- (4.473,0.005) -- (4.845,0.005) -- (4.845,0.001) -- (5.218,0.001) -- (5.218,0.001) -- (5.591,0.001) -- (5.591,0.000) -- (5.964,0.000) -- (5.964,0.001) -- (6.336,0.001) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.000) -- (8.200,0.000) -- (8.20,0);
+\fill[black] (0.94,-0.02) -- (1.03,-0.16) -- (1.12,-0.02) -- cycle;
+\fill[iscandarblue] (1.95,-0.02) -- (2.04,-0.16) -- (2.13,-0.02) -- cycle;
+\draw (0,0) rectangle (8.2,2.6);
+\end{scope}
+\begin{scope}[shift={(13.9,0.0)}]
+\node[anchor=south west] at (0,2.68) {\small 8 pages};
+\draw[gray!30,thin] (2.24,0) -- (2.24,2.6);
+\node[anchor=north] at (2.24,-0.28) {\scriptsize $10^0$};
+\draw (2.24,0) -- (2.24,-0.07);
+\draw[gray!30,thin] (5.22,0) -- (5.22,2.6);
+\node[anchor=north] at (5.22,-0.28) {\scriptsize $10^1$};
+\draw (5.22,0) -- (5.22,-0.07);
+\draw[gray!30,thin] (8.20,0) -- (8.20,2.6);
+\node[anchor=north] at (8.20,-0.28) {\scriptsize $10^2$};
+\draw (8.20,0) -- (8.20,-0.07);
+\draw (0,0.00) -- (-0.07,0.00);
+\node[anchor=east] at (-0.12,0.00) {\scriptsize 0\%};
+\draw (0,1.30) -- (-0.07,1.30);
+\node[anchor=east] at (-0.12,1.30) {\scriptsize 45\%};
+\draw (0,2.60) -- (-0.07,2.60);
+\node[anchor=east] at (-0.12,2.60) {\scriptsize 90\%};
+\draw[black,dashed,thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,1.685) -- (2.236,1.685) -- (2.236,1.085) -- (2.609,1.085) -- (2.609,0.080) -- (2.982,0.080) -- (2.982,0.017) -- (3.355,0.017) -- (3.355,0.011) -- (3.727,0.011) -- (3.727,0.003) -- (4.100,0.003) -- (4.100,0.003) -- (4.473,0.003) -- (4.473,0.002) -- (4.845,0.002) -- (4.845,0.002) -- (5.218,0.002) -- (5.218,0.000) -- (5.591,0.000) -- (5.591,0.001) -- (5.964,0.001) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.000) -- (8.200,0.000) -- (8.20,0);
+\draw[iscandarblue,very thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,2.598) -- (2.236,2.598) -- (2.236,0.109) -- (2.609,0.109) -- (2.609,0.117) -- (2.982,0.117) -- (2.982,0.034) -- (3.355,0.034) -- (3.355,0.010) -- (3.727,0.010) -- (3.727,0.010) -- (4.100,0.010) -- (4.100,0.004) -- (4.473,0.004) -- (4.473,0.004) -- (4.845,0.004) -- (4.845,0.001) -- (5.218,0.001) -- (5.218,0.001) -- (5.591,0.001) -- (5.591,0.000) -- (5.964,0.000) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.000) -- (8.200,0.000) -- (8.20,0);
+\fill[black] (2.14,-0.02) -- (2.23,-0.16) -- (2.32,-0.02) -- cycle;
+\fill[iscandarblue] (2.02,-0.02) -- (2.11,-0.16) -- (2.20,-0.02) -- cycle;
+\draw (0,0) rectangle (8.2,2.6);
+\end{scope}
+\begin{scope}[shift={(0.0,-4.7)}]
+\node[anchor=south west] at (0,2.68) {\small 16 pages};
+\draw[gray!30,thin] (2.24,0) -- (2.24,2.6);
+\node[anchor=north] at (2.24,-0.28) {\scriptsize $10^0$};
+\draw (2.24,0) -- (2.24,-0.07);
+\draw[gray!30,thin] (5.22,0) -- (5.22,2.6);
+\node[anchor=north] at (5.22,-0.28) {\scriptsize $10^1$};
+\draw (5.22,0) -- (5.22,-0.07);
+\draw[gray!30,thin] (8.20,0) -- (8.20,2.6);
+\node[anchor=north] at (8.20,-0.28) {\scriptsize $10^2$};
+\draw (8.20,0) -- (8.20,-0.07);
+\draw (0,0.00) -- (-0.07,0.00);
+\node[anchor=east] at (-0.12,0.00) {\scriptsize 0\%};
+\draw (0,1.30) -- (-0.07,1.30);
+\node[anchor=east] at (-0.12,1.30) {\scriptsize 45\%};
+\draw (0,2.60) -- (-0.07,2.60);
+\node[anchor=east] at (-0.12,2.60) {\scriptsize 90\%};
+\draw[black,dashed,thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,0.000) -- (2.236,0.000) -- (2.236,0.000) -- (2.609,0.000) -- (2.609,2.427) -- (2.982,2.427) -- (2.982,0.393) -- (3.355,0.393) -- (3.355,0.035) -- (3.727,0.035) -- (3.727,0.021) -- (4.100,0.021) -- (4.100,0.005) -- (4.473,0.005) -- (4.473,0.005) -- (4.845,0.005) -- (4.845,0.002) -- (5.218,0.002) -- (5.218,0.001) -- (5.591,0.001) -- (5.591,0.000) -- (5.964,0.000) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.000) -- (8.200,0.000) -- (8.20,0);
+\draw[iscandarblue,very thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,2.144) -- (2.236,2.144) -- (2.236,0.447) -- (2.609,0.447) -- (2.609,0.114) -- (2.982,0.114) -- (2.982,0.072) -- (3.355,0.072) -- (3.355,0.084) -- (3.727,0.084) -- (3.727,0.016) -- (4.100,0.016) -- (4.100,0.006) -- (4.473,0.006) -- (4.473,0.004) -- (4.845,0.004) -- (4.845,0.002) -- (5.218,0.002) -- (5.218,0.000) -- (5.591,0.000) -- (5.591,0.000) -- (5.964,0.000) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.001) -- (8.200,0.001) -- (8.20,0);
+\fill[black] (2.86,-0.02) -- (2.95,-0.16) -- (3.04,-0.02) -- cycle;
+\fill[iscandarblue] (2.10,-0.02) -- (2.19,-0.16) -- (2.28,-0.02) -- cycle;
+\draw (0,0) rectangle (8.2,2.6);
+\end{scope}
+\begin{scope}[shift={(13.9,-4.7)}]
+\node[anchor=south west] at (0,2.68) {\small 32 pages};
+\draw[gray!30,thin] (2.24,0) -- (2.24,2.6);
+\node[anchor=north] at (2.24,-0.28) {\scriptsize $10^0$};
+\draw (2.24,0) -- (2.24,-0.07);
+\draw[gray!30,thin] (5.22,0) -- (5.22,2.6);
+\node[anchor=north] at (5.22,-0.28) {\scriptsize $10^1$};
+\draw (5.22,0) -- (5.22,-0.07);
+\draw[gray!30,thin] (8.20,0) -- (8.20,2.6);
+\node[anchor=north] at (8.20,-0.28) {\scriptsize $10^2$};
+\draw (8.20,0) -- (8.20,-0.07);
+\draw (0,0.00) -- (-0.07,0.00);
+\node[anchor=east] at (-0.12,0.00) {\scriptsize 0\%};
+\draw (0,1.30) -- (-0.07,1.30);
+\node[anchor=east] at (-0.12,1.30) {\scriptsize 45\%};
+\draw (0,2.60) -- (-0.07,2.60);
+\node[anchor=east] at (-0.12,2.60) {\scriptsize 90\%};
+\draw[black,dashed,thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,0.000) -- (2.236,0.000) -- (2.236,0.000) -- (2.609,0.000) -- (2.609,0.000) -- (2.982,0.000) -- (2.982,0.000) -- (3.355,0.000) -- (3.355,0.388) -- (3.727,0.388) -- (3.727,2.391) -- (4.100,2.391) -- (4.100,0.066) -- (4.473,0.066) -- (4.473,0.028) -- (4.845,0.028) -- (4.845,0.011) -- (5.218,0.011) -- (5.218,0.003) -- (5.591,0.003) -- (5.591,0.001) -- (5.964,0.001) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.000) -- (8.200,0.000) -- (8.20,0);
+\draw[iscandarblue,very thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,0.000) -- (2.236,0.000) -- (2.236,2.436) -- (2.609,2.436) -- (2.609,0.088) -- (2.982,0.088) -- (2.982,0.261) -- (3.355,0.261) -- (3.355,0.066) -- (3.727,0.066) -- (3.727,0.023) -- (4.100,0.023) -- (4.100,0.008) -- (4.473,0.008) -- (4.473,0.005) -- (4.845,0.005) -- (4.845,0.002) -- (5.218,0.002) -- (5.218,0.000) -- (5.591,0.000) -- (5.591,0.000) -- (5.964,0.000) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.000) -- (8.200,0.000) -- (8.20,0);
+\fill[black] (3.64,-0.02) -- (3.73,-0.16) -- (3.82,-0.02) -- cycle;
+\fill[iscandarblue] (2.30,-0.02) -- (2.39,-0.16) -- (2.48,-0.02) -- cycle;
+\draw (0,0) rectangle (8.2,2.6);
+\end{scope}
+\end{tikzpicture}%
+}
+\caption{Allocation time of Iscandar (blue solid curve) versus Buddy System (dashed curve), as measured by tests run under a patched version of Debian (Fubuki).
+The horizontal axis is the QEMU simulated microprocessor cycles taken by each allocation, whether Iscandar or buddy system, divided by the median of cycles taken by all the allocations timed for this figure.}
+\label{fig:ich3-alloc-distributions}
+\end{figure}
+
+\noindent The median of all 80,000 samples is 32,030 cycles. On that ruler, Iscandar's medians for 1, 8, 16 and 32 pages stand at 0.86, 0.91, 0.97, 1.12, and the control's at 0.39, 1.00, 1.73, 3.18.
+
+\noindent Note how Iscandar's medians stay near one place, while the Buddy System's medians shift with the number of pages requested.\\
+
+\noindent Iscandar's time plot thus exhibits scale invariance, an artifact of the constant time algorithm used for finding available memory: its search is bounded independently of the size requested, where conventional strategies do work that grows with that size.
+
+\subsection{Deallocation}
+
+
+% --- deallocation figure ---
+\begin{figure}[H]
+\centering
+\definecolor{iscandarblue}{rgb}{0.05,0.35,1.0}
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}
+\begin{scope}[shift={(0.0,0.0)}]
+\node[anchor=south west] at (0,2.68) {\small 1 page};
+\draw[gray!30,thin] (2.24,0) -- (2.24,2.6);
+\node[anchor=north] at (2.24,-0.28) {\scriptsize $10^0$};
+\draw (2.24,0) -- (2.24,-0.07);
+\draw[gray!30,thin] (5.22,0) -- (5.22,2.6);
+\node[anchor=north] at (5.22,-0.28) {\scriptsize $10^1$};
+\draw (5.22,0) -- (5.22,-0.07);
+\draw[gray!30,thin] (8.20,0) -- (8.20,2.6);
+\node[anchor=north] at (8.20,-0.28) {\scriptsize $10^2$};
+\draw (8.20,0) -- (8.20,-0.07);
+\draw (0,0.00) -- (-0.07,0.00);
+\node[anchor=east] at (-0.12,0.00) {\scriptsize 0\%};
+\draw (0,1.30) -- (-0.07,1.30);
+\node[anchor=east] at (-0.12,1.30) {\scriptsize 40\%};
+\draw (0,2.60) -- (-0.07,2.60);
+\node[anchor=east] at (-0.12,2.60) {\scriptsize 80\%};
+\draw[black,dashed,thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,1.160) -- (0.745,1.160) -- (0.745,1.222) -- (1.118,1.222) -- (1.118,0.416) -- (1.491,0.416) -- (1.491,0.290) -- (1.864,0.290) -- (1.864,0.087) -- (2.236,0.087) -- (2.236,0.039) -- (2.609,0.039) -- (2.609,0.019) -- (2.982,0.019) -- (2.982,0.008) -- (3.355,0.008) -- (3.355,0.003) -- (3.727,0.003) -- (3.727,0.002) -- (4.100,0.002) -- (4.100,0.001) -- (4.473,0.001) -- (4.473,0.001) -- (4.845,0.001) -- (4.845,0.000) -- (5.218,0.000) -- (5.218,0.000) -- (5.591,0.000) -- (5.591,0.001) -- (5.964,0.001) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.001) -- (8.200,0.001) -- (8.20,0);
+\draw[iscandarblue,very thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,2.483) -- (1.864,2.483) -- (1.864,0.340) -- (2.236,0.340) -- (2.236,0.262) -- (2.609,0.262) -- (2.609,0.076) -- (2.982,0.076) -- (2.982,0.045) -- (3.355,0.045) -- (3.355,0.018) -- (3.727,0.018) -- (3.727,0.011) -- (4.100,0.011) -- (4.100,0.006) -- (4.473,0.006) -- (4.473,0.003) -- (4.845,0.003) -- (4.845,0.002) -- (5.218,0.002) -- (5.218,0.002) -- (5.591,0.002) -- (5.591,0.001) -- (5.964,0.001) -- (5.964,0.001) -- (6.336,0.001) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.001) -- (8.200,0.001) -- (8.20,0);
+\fill[black] (0.73,-0.02) -- (0.82,-0.16) -- (0.91,-0.02) -- cycle;
+\fill[iscandarblue] (1.67,-0.02) -- (1.76,-0.16) -- (1.85,-0.02) -- cycle;
+\draw (0,0) rectangle (8.2,2.6);
+\end{scope}
+\begin{scope}[shift={(13.9,0.0)}]
+\node[anchor=south west] at (0,2.68) {\small 8 pages};
+\draw[gray!30,thin] (2.24,0) -- (2.24,2.6);
+\node[anchor=north] at (2.24,-0.28) {\scriptsize $10^0$};
+\draw (2.24,0) -- (2.24,-0.07);
+\draw[gray!30,thin] (5.22,0) -- (5.22,2.6);
+\node[anchor=north] at (5.22,-0.28) {\scriptsize $10^1$};
+\draw (5.22,0) -- (5.22,-0.07);
+\draw[gray!30,thin] (8.20,0) -- (8.20,2.6);
+\node[anchor=north] at (8.20,-0.28) {\scriptsize $10^2$};
+\draw (8.20,0) -- (8.20,-0.07);
+\draw (0,0.00) -- (-0.07,0.00);
+\node[anchor=east] at (-0.12,0.00) {\scriptsize 0\%};
+\draw (0,1.30) -- (-0.07,1.30);
+\node[anchor=east] at (-0.12,1.30) {\scriptsize 50\%};
+\draw (0,2.60) -- (-0.07,2.60);
+\node[anchor=east] at (-0.12,2.60) {\scriptsize 100\%};
+\draw[black,dashed,thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,2.092) -- (1.864,2.092) -- (1.864,0.363) -- (2.236,0.363) -- (2.236,0.084) -- (2.609,0.084) -- (2.609,0.043) -- (2.982,0.043) -- (2.982,0.007) -- (3.355,0.007) -- (3.355,0.002) -- (3.727,0.002) -- (3.727,0.001) -- (4.100,0.001) -- (4.100,0.001) -- (4.473,0.001) -- (4.473,0.001) -- (4.845,0.001) -- (4.845,0.003) -- (5.218,0.003) -- (5.218,0.001) -- (5.591,0.001) -- (5.591,0.000) -- (5.964,0.000) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.001) -- (7.827,0.001) -- (7.827,0.002) -- (8.200,0.002) -- (8.20,0);
+\draw[iscandarblue,very thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,2.402) -- (2.236,2.402) -- (2.236,0.047) -- (2.609,0.047) -- (2.609,0.101) -- (2.982,0.101) -- (2.982,0.027) -- (3.355,0.027) -- (3.355,0.010) -- (3.727,0.010) -- (3.727,0.004) -- (4.100,0.004) -- (4.100,0.002) -- (4.473,0.002) -- (4.473,0.001) -- (4.845,0.001) -- (4.845,0.002) -- (5.218,0.002) -- (5.218,0.001) -- (5.591,0.001) -- (5.591,0.000) -- (5.964,0.000) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.003) -- (8.200,0.003) -- (8.20,0);
+\fill[black] (1.73,-0.02) -- (1.82,-0.16) -- (1.91,-0.02) -- cycle;
+\fill[iscandarblue] (1.91,-0.02) -- (2.00,-0.16) -- (2.09,-0.02) -- cycle;
+\draw (0,0) rectangle (8.2,2.6);
+\end{scope}
+\begin{scope}[shift={(0.0,-4.7)}]
+\node[anchor=south west] at (0,2.68) {\small 16 pages};
+\draw[gray!30,thin] (2.24,0) -- (2.24,2.6);
+\node[anchor=north] at (2.24,-0.28) {\scriptsize $10^0$};
+\draw (2.24,0) -- (2.24,-0.07);
+\draw[gray!30,thin] (5.22,0) -- (5.22,2.6);
+\node[anchor=north] at (5.22,-0.28) {\scriptsize $10^1$};
+\draw (5.22,0) -- (5.22,-0.07);
+\draw[gray!30,thin] (8.20,0) -- (8.20,2.6);
+\node[anchor=north] at (8.20,-0.28) {\scriptsize $10^2$};
+\draw (8.20,0) -- (8.20,-0.07);
+\draw (0,0.00) -- (-0.07,0.00);
+\node[anchor=east] at (-0.12,0.00) {\scriptsize 0\%};
+\draw (0,1.30) -- (-0.07,1.30);
+\node[anchor=east] at (-0.12,1.30) {\scriptsize 50\%};
+\draw (0,2.60) -- (-0.07,2.60);
+\node[anchor=east] at (-0.12,2.60) {\scriptsize 100\%};
+\draw[black,dashed,thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,0.000) -- (2.236,0.000) -- (2.236,2.402) -- (2.609,2.402) -- (2.609,0.080) -- (2.982,0.080) -- (2.982,0.086) -- (3.355,0.086) -- (3.355,0.015) -- (3.727,0.015) -- (3.727,0.002) -- (4.100,0.002) -- (4.100,0.004) -- (4.473,0.004) -- (4.473,0.001) -- (4.845,0.001) -- (4.845,0.002) -- (5.218,0.002) -- (5.218,0.001) -- (5.591,0.001) -- (5.591,0.001) -- (5.964,0.001) -- (5.964,0.001) -- (6.336,0.001) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.004) -- (7.455,0.004) -- (7.455,0.001) -- (7.827,0.001) -- (7.827,0.000) -- (8.200,0.000) -- (8.20,0);
+\draw[iscandarblue,very thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,0.742) -- (2.236,0.742) -- (2.236,1.600) -- (2.609,1.600) -- (2.609,0.045) -- (2.982,0.045) -- (2.982,0.094) -- (3.355,0.094) -- (3.355,0.033) -- (3.727,0.033) -- (3.727,0.066) -- (4.100,0.066) -- (4.100,0.004) -- (4.473,0.004) -- (4.473,0.004) -- (4.845,0.004) -- (4.845,0.003) -- (5.218,0.003) -- (5.218,0.002) -- (5.591,0.002) -- (5.591,0.002) -- (5.964,0.002) -- (5.964,0.001) -- (6.336,0.001) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.005) -- (8.200,0.005) -- (8.20,0);
+\fill[black] (2.39,-0.02) -- (2.48,-0.16) -- (2.57,-0.02) -- cycle;
+\fill[iscandarblue] (2.17,-0.02) -- (2.26,-0.16) -- (2.35,-0.02) -- cycle;
+\draw (0,0) rectangle (8.2,2.6);
+\end{scope}
+\begin{scope}[shift={(13.9,-4.7)}]
+\node[anchor=south west] at (0,2.68) {\small 32 pages};
+\draw[gray!30,thin] (2.24,0) -- (2.24,2.6);
+\node[anchor=north] at (2.24,-0.28) {\scriptsize $10^0$};
+\draw (2.24,0) -- (2.24,-0.07);
+\draw[gray!30,thin] (5.22,0) -- (5.22,2.6);
+\node[anchor=north] at (5.22,-0.28) {\scriptsize $10^1$};
+\draw (5.22,0) -- (5.22,-0.07);
+\draw[gray!30,thin] (8.20,0) -- (8.20,2.6);
+\node[anchor=north] at (8.20,-0.28) {\scriptsize $10^2$};
+\draw (8.20,0) -- (8.20,-0.07);
+\draw (0,0.00) -- (-0.07,0.00);
+\node[anchor=east] at (-0.12,0.00) {\scriptsize 0\%};
+\draw (0,1.30) -- (-0.07,1.30);
+\node[anchor=east] at (-0.12,1.30) {\scriptsize 50\%};
+\draw (0,2.60) -- (-0.07,2.60);
+\node[anchor=east] at (-0.12,2.60) {\scriptsize 100\%};
+\draw[black,dashed,thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,0.000) -- (2.236,0.000) -- (2.236,0.000) -- (2.609,0.000) -- (2.609,0.000) -- (2.982,0.000) -- (2.982,2.342) -- (3.355,2.342) -- (3.355,0.133) -- (3.727,0.133) -- (3.727,0.079) -- (4.100,0.079) -- (4.100,0.024) -- (4.473,0.024) -- (4.473,0.009) -- (4.845,0.009) -- (4.845,0.001) -- (5.218,0.001) -- (5.218,0.002) -- (5.591,0.002) -- (5.591,0.000) -- (5.964,0.000) -- (5.964,0.000) -- (6.336,0.000) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.006) -- (7.082,0.006) -- (7.082,0.004) -- (7.455,0.004) -- (7.455,0.000) -- (7.827,0.000) -- (7.827,0.000) -- (8.200,0.000) -- (8.20,0);
+\draw[iscandarblue,very thick] (0,0) -- (0.000,0.000) -- (0.373,0.000) -- (0.373,0.000) -- (0.745,0.000) -- (0.745,0.000) -- (1.118,0.000) -- (1.118,0.000) -- (1.491,0.000) -- (1.491,0.000) -- (1.864,0.000) -- (1.864,0.000) -- (2.236,0.000) -- (2.236,0.000) -- (2.609,0.000) -- (2.609,2.233) -- (2.982,2.233) -- (2.982,0.052) -- (3.355,0.052) -- (3.355,0.245) -- (3.727,0.245) -- (3.727,0.037) -- (4.100,0.037) -- (4.100,0.009) -- (4.473,0.009) -- (4.473,0.006) -- (4.845,0.006) -- (4.845,0.003) -- (5.218,0.003) -- (5.218,0.002) -- (5.591,0.002) -- (5.591,0.001) -- (5.964,0.001) -- (5.964,0.001) -- (6.336,0.001) -- (6.336,0.000) -- (6.709,0.000) -- (6.709,0.000) -- (7.082,0.000) -- (7.082,0.000) -- (7.455,0.000) -- (7.455,0.001) -- (7.827,0.001) -- (7.827,0.008) -- (8.200,0.008) -- (8.20,0);
+\fill[black] (3.15,-0.02) -- (3.24,-0.16) -- (3.33,-0.02) -- cycle;
+\fill[iscandarblue] (2.60,-0.02) -- (2.69,-0.16) -- (2.78,-0.02) -- cycle;
+\draw (0,0) rectangle (8.2,2.6);
+\end{scope}
+\end{tikzpicture}%
+}
+\caption{Deallocation time of Iscandar (blue solid curve) versus Buddy System (dashed curve), as measured by tests run under a patched version of Debian (Fubuki). The horizontal axis is the QEMU simulated microprocessor cycles taken by each deallocation, whether Iscandar or buddy system, divided by the median of cycles taken by all the deallocations timed for this figure.}
+
+\label{fig:ich3-free-distributions}
+\end{figure}
+
+Deallocation shows the same pattern. On its pooled ruler (median of all 80,000 samples, 20,212 cycles), Iscandar's medians for 1, 8, 16 and 32 pages stand at 0.70, 0.84, 1.01, 1.42, and the control's at 0.34, 0.72, 1.21, 2.18. Iscandar's deallocation center drifts more than its allocation center, and still about a third as much as Buddy System's.
 
 \section{Conclusion}
-% Status: NOT YET RUN. To be written after the live measurements.
+
+The idea about this third paper in the series the author wrote about Iscandar is that the theory and the simulation of the first two papers respectively actually deliver here a working QEMU guest only one step away from bare metal.
+
+\begin {center}
+Iscandar Just Works. In Real Time.\\
+\end {center}
+
+\begin {center}
+The gift of deterministic memory allocation is now in your hands.
+\end {center}
+
 
 \section*{Acknowledgements}
-% Paper 3 acknowledgement text has not been dictated.
+The author's diabetes is getting worse, and so he has Muse assemble, run, and graph his test data and check the format of his paper. All of the ideas and theories in this paper are the author's own, and Muse's help was mechanical only, given at the author's direction.
+
 
 \begin{thebibliography}{9}
 
@@ -333,6 +543,21 @@ Andrew Jonathan Fine.
 \newblock Iscandar Revisited: Expansion to k=4 Theory For Running Debian.
 \newblock Zenodo, 2026.
 \newblock DOI: 10.5281/zenodo.24044354.
+
+\bibitem{bellard2005}
+Fabrice Bellard.
+QEMU, a Fast and Portable Dynamic Translator.
+USENIX Annual Technical Conference, FREENIX Track, 2005.
+
+\bibitem{debian13}
+The Debian Project.
+Debian GNU/Linux 13 ``Trixie''.
+\url{https://www.debian.org/releases/trixie/}
+
+\bibitem{elbe}
+Linutronix.
+ELBE: Embedded Linux Build Environment.
+\url{https://elbeproject.org}
 
 \end{thebibliography}
 
